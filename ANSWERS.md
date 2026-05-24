@@ -2,7 +2,7 @@
 
 ## 1. How to run
 
-**Prerequisites:** Python 3.10 or later (no pip installs — standard library only).
+**Prerequisites:** Python 3.10 or later. No pip installs — standard library only.
 
 ```bash
 git clone https://github.com/youruser/country-weather-explorer.git
@@ -11,81 +11,89 @@ cd country-weather-explorer
 # Single country with live weather
 python3 app.py info Japan
 
-# Country with spaces in name
+# Multi-word country name
 python3 app.py info "New Zealand"
 
-# Resolve border codes to full names (extra API calls)
+# Resolve border codes to full country names (extra API calls)
 python3 app.py info Germany --expand-borders
 
-# Compare multiple countries side-by-side
+# Skip weather fetch
+python3 app.py info France --no-weather
+
+# Side-by-side comparison table
 python3 app.py compare India China "United States"
 
-# List all countries in a region sorted by population
+# All countries in a region, sorted by population
 python3 app.py region Europe
 
-# Run the full test suite (39 tests, no pytest needed)
+# Full test suite — 64 tests, no pytest needed
 python3 test_app.py
 ```
 
-If Python 3.10 isn't the default on your machine, substitute `python3.10` (or later) for `python3`.
+Verify your Python version first: `python3 --version` (must be 3.10+).
 
 ---
 
 ## 2. Stack choice
 
-**Python 3 standard library only** — no third-party packages.
+**Python 3 standard library only** — zero third-party dependencies.
 
-**Why this stack:**
-- Zero install friction: `git clone` then run. No virtual env, no `pip install`, no
-  version conflicts. This matters a lot for "fresh machine" portability.
-- Python's `urllib`, `json`, `argparse`, `socket`, and `unittest.mock` cover every
-  requirement cleanly. Adding `requests` or `httpx` would be a net negative here —
-  more surface area for no gain.
-- `argparse` gives proper `--help`, subcommands, and error messages essentially for free.
-- `unittest` ships with Python and supports mocking without external dependencies, so the
-  test suite works the same way: clone and run.
+**Why:**
+- Zero install friction on a fresh machine. `git clone` then run — no `pip install`,
+  no virtual env, no version conflicts. That constraint comes directly from the README
+  requirement.
+- `urllib`, `json`, `argparse`, `socket`, and `unittest.mock` cover every requirement
+  without additional surface area. Adding `requests` or `httpx` would be a
+  net negative here.
+- `argparse` gives proper `--help`, subcommands, type checking, and error messages
+  for free. Building that by hand would be error-prone and untestable.
+- `unittest` ships with Python and supports mocking without external packages, so the
+  test suite has the same zero-install guarantee as the app itself.
 
 **A worse choice — Node.js/TypeScript with `axios` + `commander`:**
-Not because Node is bad, but because it would require `npm install` before the tool
-runs at all, plus a build step if TypeScript is used. That's two extra failure points
-("npm not found", version mismatches) before the user can even try the tool. For a
-zero-dependency CLI that reads from HTTP APIs and prints to stdout, Python's standard
-library is the tightest fit.
+Requires `npm install` before the tool runs at all, plus a build step if TypeScript
+is used. That's two extra failure modes ("npm not found", version mismatches) before
+the user even tries the tool. For a CLI that reads from two HTTP APIs and prints to
+stdout, Python's standard library is the tightest possible fit.
 
 ---
 
 ## 3. One real edge case
 
-**Edge case: `urllib.request.urlopen` raises `socket.timeout`, not `TimeoutError`,
-when its timeout fires — and these are different exception types below Python 3.11.**
+**`urllib.request.urlopen` raises `socket.timeout`, not `TimeoutError`, when its
+timeout fires — and these are distinct exception types below Python 3.11.**
 
-**File:** `app.py`, `fetch_json()`, line 60:
+**File:** `app.py`, `fetch_json()`, line 65:
 
 ```python
 except (socket.timeout, TimeoutError) as e:
-    # socket.timeout is what urllib actually raises on timeout;
-    # TimeoutError is kept for compatibility with mocks/tests.
+    # socket.timeout is what urllib raises on timeout;
+    # TimeoutError is kept for test-mock compatibility.
     last_error = e
 ```
 
-**What happens without this line:**
+**What happens without `socket.timeout` in that clause:**
+
 When `urllib.request.urlopen(req, timeout=10)` hits the time limit it raises
 `socket.timeout` (a subclass of `OSError`), *not* the built-in `TimeoutError`.
-If only `TimeoutError` is caught, the exception falls through the handler on real
-network calls and produces a raw, user-hostile traceback:
+If only `TimeoutError` is caught, the exception escapes all three `except` blocks,
+bypasses the retry loop entirely, and reaches the user as a raw traceback:
 
 ```
+  File ".../urllib/request.py", line 1348, in do_open
+    raise URLError(err)
 socket.timeout: timed out
 ```
 
-instead of:
+With both caught, the user sees the clean, retry-aware message:
 
 ```
-⚠️  Could not fetch weather: API request failed after 2 attempt(s): timed out
+⚠️  Could not fetch weather: API request failed after 3 attempt(s): timed out
 ```
 
-The test `test_socket_timeout_is_caught` in `test_app.py` (line 72) explicitly
-exercises `socket.timeout` (not `TimeoutError`) to verify this is handled correctly.
+**Verified by test:** `test_socket_timeout_caught` in `test_app.py` (line 172)
+explicitly raises `socket.timeout` (not `TimeoutError`) and asserts it produces
+a `RuntimeError`, not an uncaught propagation.
 
 ---
 
@@ -93,48 +101,51 @@ exercises `socket.timeout` (not `TimeoutError`) to verify this is handled correc
 
 **Tool used:** Claude (Anthropic)
 
-**What I asked:**
-1. "What is the WMO weather interpretation code table used by Open-Meteo?" — Claude gave
-   me the mapping of integer codes to human-readable conditions (e.g. `0 = Clear sky`,
-   `95 = Thunderstorm`). I used this to build the `WMO_CODES` dict in `app.py`
-   (lines 124–133).
+**What I asked and used:**
 
-2. "What's the correct Open-Meteo query string format to request current temperature,
-   humidity, wind speed, and weather code in a single call?" — Claude gave me the
-   parameter names (`current`, `wind_speed_unit`, `timezone`). I verified these against
-   the Open-Meteo docs and kept them as-is since they matched exactly.
+1. *"What is the WMO weather interpretation code table used by Open-Meteo?"*
+   Claude gave me the integer → string mapping (e.g. `0 = Clear sky`,
+   `95 = Thunderstorm`). Used verbatim to build `WMO_CODES` in `app.py`
+   (lines 149–158), then verified against the Open-Meteo documentation.
 
-3. "How should I handle urllib HTTPError vs URLError differently for retry logic?" —
-   Claude explained that `HTTPError` is a subclass of `URLError` and carries a `.code`
-   attribute, so I can branch on `e.code < 500` to decide whether to retry. It also
-   mentioned catching `TimeoutError`. I used this in `fetch_json()` (lines 46–62).
+2. *"What query parameters does Open-Meteo use to fetch current temperature,
+   humidity, wind speed, and weather code in one call?"*
+   Claude gave me `current`, `wind_speed_unit`, and `timezone`. These matched
+   the docs exactly so I kept them as-is.
 
-**What I changed about the AI output (point 3 specifically):**
-Claude's initial suggestion caught `TimeoutError` as the timeout exception and used a
-blanket `except Exception` outer clause. I changed it in two ways:
+3. *"How should urllib HTTPError vs URLError be handled differently for retry
+   logic, and how does urllib signal a timeout?"*
+   Claude explained the `HTTPError` / `URLError` inheritance tree and suggested
+   branching on `e.code < 500`. It also mentioned catching `TimeoutError`.
 
-1. Added `socket.timeout` alongside `TimeoutError` — because `urllib.request.urlopen`
-   actually raises `socket.timeout` (not `TimeoutError`) when the timeout fires.
-   Claude's version would silently miss real network timeouts.
+**What I changed about the AI output (item 3):**
 
-2. Replaced `except Exception` with specific exception types only
-   (`HTTPError`, `URLError`, `socket.timeout`, `TimeoutError`). A blanket
-   `except Exception` swallows `KeyboardInterrupt` and `SystemExit`, which are both
-   `BaseException` subclasses — meaning Ctrl-C would be silently eaten inside the
-   retry loop rather than reaching the handler in `main()`.
+Claude's suggestion had two problems I fixed:
+
+- It caught only `TimeoutError`, not `socket.timeout`. On real network calls
+  `urllib` raises `socket.timeout` (an `OSError` subclass). `TimeoutError` is
+  only raised in controlled environments like test mocks. Without `socket.timeout`
+  the retry loop silently misses real timeouts on slow connections.
+
+- It used a broad `except Exception` outer clause. `Exception` is a superclass of
+  `KeyboardInterrupt` only in Python 2; in Python 3, `KeyboardInterrupt` derives
+  from `BaseException`, so it propagates fine. But `except Exception` would still
+  catch unexpected exceptions (e.g. `MemoryError`) that should terminate the
+  program. I replaced it with the three specific types we actually expect:
+  `HTTPError`, `URLError`, and `(socket.timeout, TimeoutError)`.
 
 ---
 
 ## 5. Honest gap
 
-**What isn't good enough:** The `compare` command fetches countries and weather
-sequentially — one REST Countries call then one Open-Meteo call per country, in series.
-For five countries that's up to ten round-trip requests happening one after the other.
-On a slow connection this is noticeably sluggish.
+**What isn't good enough:** `compare` fetches countries and weather strictly
+sequentially. Five countries → up to ten round-trip requests, one after the other.
+On a slow connection (or behind the assessment's deliberately slow proxy) this is
+noticeably sluggish.
 
-**What I'd do with another day:** Switch the weather fetches inside `cmd_compare` to run
-concurrently using `concurrent.futures.ThreadPoolExecutor`. The country lookups can't
-easily be parallelised because the REST Countries search endpoint doesn't accept a batch
-of names, but the weather calls are fully independent and would complete in the time of
-the single slowest request rather than the sum of all of them. I'd also add a
-`--timeout` flag so users can trade accuracy for speed on flaky connections.
+**What I'd do with another day:** Parallelise the weather calls using
+`concurrent.futures.ThreadPoolExecutor`. The country lookups can't easily be
+batched because the REST Countries search endpoint accepts only one name at a time,
+but weather requests are completely independent — all N calls could complete in
+the time of the single slowest one rather than the sum of all of them. I'd also
+add a `--timeout` flag so users can trade some resilience for speed.
