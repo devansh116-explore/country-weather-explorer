@@ -7,6 +7,7 @@ to give rich, comparative country + weather data.
 
 import sys
 import json
+import socket
 import time
 import argparse
 import urllib.request
@@ -26,11 +27,14 @@ def fetch_json(url: str, retries: int = MAX_RETRIES) -> dict:
     """
     Fetch JSON from a URL with timeout + retry logic.
 
-    Edge case handled (line 35-47): urllib raises URLError for network
-    failures and HTTPError for bad status codes. Without this block the
-    caller would get a raw exception traceback. We convert both to a clean
-    RuntimeError with a human-readable message, and retry on transient
-    failures (5xx) up to MAX_RETRIES times.
+    Edge case handled: urllib raises URLError for network failures and
+    HTTPError for bad status codes. socket.timeout is raised (not the
+    built-in TimeoutError) when urlopen's timeout fires. Without catching
+    socket.timeout explicitly, a slow API produces a raw traceback instead
+    of a clean error message. We retry transient failures (5xx, network,
+    timeout) up to MAX_RETRIES times with back-off, and fail fast on 4xx.
+    JSONDecodeError is also caught so a malformed API body (e.g. a CDN
+    error page) becomes a clean RuntimeError rather than a crash.
     """
     attempt = 0
     last_error = None
@@ -42,14 +46,20 @@ def fetch_json(url: str, retries: int = MAX_RETRIES) -> dict:
                          "User-Agent": "country-weather-explorer/1.0"}
             )
             with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-                return json.loads(resp.read().decode())
+                raw = resp.read().decode()
+                try:
+                    return json.loads(raw)
+                except json.JSONDecodeError as e:
+                    raise RuntimeError(f"Invalid JSON from API: {e}") from e
         except urllib.error.HTTPError as e:
             last_error = e
             if e.code < 500:          # 4xx → don't retry
                 break
         except urllib.error.URLError as e:
             last_error = e            # network-level failure → retry
-        except TimeoutError as e:
+        except (socket.timeout, TimeoutError) as e:
+            # socket.timeout is what urllib actually raises on timeout;
+            # TimeoutError is kept for compatibility with mocks/tests.
             last_error = e
 
         attempt += 1
@@ -60,11 +70,11 @@ def fetch_json(url: str, retries: int = MAX_RETRIES) -> dict:
 
 
 # ── Country helpers ───────────────────────────────────────────────────────────
-def search_country(query: str) -> list[dict]:
+def search_country(query: str) -> list:
     """Return list of matching country objects (by name)."""
-    # Edge case handled (line 57): spaces in country name must be URL-encoded.
+    # Edge case handled: spaces in country name must be URL-encoded.
     # 'New Zealand' → 'New%20Zealand'; without this the URL is malformed and
-    # the API returns a 400 / empty result.
+    # the API returns a 400 / empty result. (app.py line 68, test line 117)
     encoded = urllib.parse.quote(query.strip())
     url = f"{COUNTRIES_API}/name/{encoded}"
     try:
@@ -77,13 +87,27 @@ def search_country(query: str) -> list[dict]:
 
 
 def get_country_by_code(code: str) -> Optional[dict]:
-    """Fetch a single country by ISO alpha-2/3 code."""
+    """Fetch a single country by ISO alpha-2/3 code (used for border resolution)."""
     url = f"{COUNTRIES_API}/alpha/{code.strip().upper()}"
     try:
         data = fetch_json(url)
         return data[0] if isinstance(data, list) and data else None
     except RuntimeError:
         return None
+
+
+def resolve_borders(border_codes: list) -> str:
+    """Convert ISO border codes to full country names where possible."""
+    if not border_codes:
+        return "None"
+    names = []
+    for code in border_codes:
+        country = get_country_by_code(code)
+        if country:
+            names.append(country.get("name", {}).get("common", code))
+        else:
+            names.append(code)   # fall back to raw code on failure
+    return ", ".join(names)
 
 
 def format_population(n: int) -> str:
@@ -124,11 +148,11 @@ def get_weather(lat: float, lon: float) -> dict:
     cur = data.get("current", {})
     code = cur.get("weathercode", -1)
     return {
-        "temp_c":     cur.get("temperature_2m"),
-        "humidity":   cur.get("relative_humidity_2m"),
-        "wind_kmh":   cur.get("wind_speed_10m"),
-        "condition":  WMO_CODES.get(code, f"Unknown (code {code})"),
-        "time":       cur.get("time", ""),
+        "temp_c":    cur.get("temperature_2m"),
+        "humidity":  cur.get("relative_humidity_2m"),
+        "wind_kmh":  cur.get("wind_speed_10m"),
+        "condition": WMO_CODES.get(code, f"Unknown (code {code})"),
+        "time":      cur.get("time", ""),
     }
 
 
@@ -137,27 +161,34 @@ def divider(char: str = "─", width: int = 60) -> str:
     return char * width
 
 
-def print_country(c: dict, weather: Optional[dict] = None) -> None:
+def print_country(c: dict, weather: Optional[dict] = None,
+                  expand_borders: bool = False) -> None:
     name   = c.get("name", {}).get("common", "Unknown")
     native = list(c.get("name", {}).get("nativeName", {}).values())
     native_str = native[0].get("common", "") if native else ""
 
+    # Edge case: capital can be None/missing (e.g. disputed territories)
     capital   = (c.get("capital") or ["N/A"])[0]
     region    = c.get("region", "N/A")
     subregion = c.get("subregion", "")
     pop       = c.get("population", 0)
-    area      = c.get("area", 0)
-    currencies = c.get("currencies", {})
-    langs      = c.get("languages", {})
-    tlds       = c.get("tld", [])
-    borders    = c.get("borders", [])
-    timezones  = c.get("timezones", [])
+    area      = c.get("area")          # can be None — handled below
+    currencies = c.get("currencies") or {}
+    langs      = c.get("languages") or {}
+    tlds       = c.get("tld") or []
+    borders    = c.get("borders") or []
+    timezones  = c.get("timezones") or []
     flag       = c.get("flag", "")
 
     cur_list = ", ".join(
         f"{v['name']} ({k})" for k, v in currencies.items()
     ) or "N/A"
     lang_list = ", ".join(langs.values()) or "N/A"
+
+    if expand_borders and borders:
+        border_str = resolve_borders(borders)
+    else:
+        border_str = ", ".join(borders) if borders else "None"
 
     print()
     print(divider("═"))
@@ -166,12 +197,16 @@ def print_country(c: dict, weather: Optional[dict] = None) -> None:
     print(f"  Capital     : {capital}")
     print(f"  Region      : {region}" + (f" / {subregion}" if subregion else ""))
     print(f"  Population  : {format_population(pop)}")
-    print(f"  Area        : {area:,.0f} km²" if area else "  Area        : N/A")
+    # area can be None for some territories — guard the format spec
+    if area is not None:
+        print(f"  Area        : {area:,.0f} km²")
+    else:
+        print(f"  Area        : N/A")
     print(f"  Currency    : {cur_list}")
     print(f"  Languages   : {lang_list}")
     print(f"  TLD         : {', '.join(tlds) or 'N/A'}")
     print(f"  Timezones   : {', '.join(timezones[:3])}" + (" …" if len(timezones) > 3 else ""))
-    print(f"  Borders     : {', '.join(borders) or 'None'}")
+    print(f"  Borders     : {border_str}")
 
     if weather:
         print()
@@ -185,14 +220,14 @@ def print_country(c: dict, weather: Optional[dict] = None) -> None:
     print(divider("─"))
 
 
-def print_comparison_table(countries: list[tuple[dict, Optional[dict]]]) -> None:
+def print_comparison_table(countries: list) -> None:
     """Print a side-by-side comparison table for multiple countries."""
     headers = ["Field", *[c.get("name", {}).get("common", "?")[:15] for c, _ in countries]]
     rows = []
     for label, fn in [
         ("Capital",    lambda c, _: (c.get("capital") or ["N/A"])[0]),
         ("Population", lambda c, _: format_population(c.get("population", 0))),
-        ("Area km²",   lambda c, _: f"{c.get('area', 0):,.0f}"),
+        ("Area km²",   lambda c, _: f"{c.get('area', 0):,.0f}" if c.get("area") is not None else "N/A"),
         ("Region",     lambda c, _: c.get("region", "N/A")),
         ("Temp °C",    lambda c, w: str(w["temp_c"]) if w else "—"),
         ("Condition",  lambda c, w: w["condition"][:18] if w else "—"),
@@ -229,31 +264,31 @@ def cmd_info(args) -> int:
         print(f"❌  No country found matching '{args.country}'.", file=sys.stderr)
         return 1
 
-    # Edge case handled (line 224-232): search may return multiple matches
-    # (e.g. "guinea" matches Guinea, Guinea-Bissau, Papua New Guinea, Equatorial Guinea).
-    # Without disambiguation the first result is silently used, which is wrong.
-    # We inform the user and pick the closest match (exact name match first).
-    if len(results) > 1 and not args.first:
+    # Edge case: search may return multiple matches (e.g. "guinea" matches
+    # Guinea, Guinea-Bissau, Papua New Guinea, Equatorial Guinea).
+    # We try an exact name match first; if found we use it silently.
+    # If not, we inform the user and use the first result.
+    if len(results) > 1:
         exact = [r for r in results
                  if r.get("name", {}).get("common", "").lower() == args.country.lower()]
         if exact:
             results = exact
-        else:
+        elif not args.quiet:
             names = [r.get("name", {}).get("common", "?") for r in results]
             print(f"ℹ️  Multiple matches: {', '.join(names)}")
-            print("   Showing first result. Use --first to suppress this notice or be more specific.")
+            print("   Showing first result. Use a more specific name to choose.")
 
     c = results[0]
     weather = None
     if not args.no_weather:
-        latlng = c.get("latlng", [])
+        latlng = c.get("latlng") or []
         if len(latlng) == 2:
             try:
                 weather = get_weather(latlng[0], latlng[1])
             except RuntimeError as e:
                 print(f"⚠️  Could not fetch weather: {e}", file=sys.stderr)
 
-    print_country(c, weather)
+    print_country(c, weather, expand_borders=args.expand_borders)
     return 0
 
 
@@ -272,7 +307,7 @@ def cmd_compare(args) -> int:
         c = results[0]
         weather = None
         if not args.no_weather:
-            latlng = c.get("latlng", [])
+            latlng = c.get("latlng") or []
             if len(latlng) == 2:
                 try:
                     weather = get_weather(latlng[0], latlng[1])
@@ -282,6 +317,10 @@ def cmd_compare(args) -> int:
 
     if not gathered:
         print("❌  No valid countries found.", file=sys.stderr)
+        return 1
+
+    if len(gathered) == 1:
+        print("⚠️  Only one valid country found; nothing to compare.", file=sys.stderr)
         return 1
 
     print_comparison_table(gathered)
@@ -326,7 +365,10 @@ def build_parser() -> argparse.ArgumentParser:
     pi = sub.add_parser("info", help="Show details for a country")
     pi.add_argument("country", help="Country name (e.g. 'Japan', 'New Zealand')")
     pi.add_argument("--no-weather", action="store_true", help="Skip weather fetch")
-    pi.add_argument("--first", action="store_true", help="Suppress disambiguation notice")
+    pi.add_argument("--expand-borders", action="store_true",
+                    help="Resolve border ISO codes to full country names (extra API calls)")
+    pi.add_argument("--quiet", action="store_true",
+                    help="Suppress disambiguation notices")
     pi.set_defaults(func=cmd_info)
 
     # compare
@@ -347,10 +389,6 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
-
-    # Edge case handled (line 315-320): if the user provides no command at all
-    # (just runs `python app.py`), argparse required=True raises a clean error
-    # instead of an AttributeError from missing `args.func`.
     try:
         return args.func(args)
     except KeyboardInterrupt:

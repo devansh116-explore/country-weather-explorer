@@ -1,29 +1,31 @@
 # 🌍 Country Weather Explorer
 
-A CLI tool that combines **REST Countries API** and **Open-Meteo** to give rich, comparative country data with live weather — no API key required.
+A CLI tool that combines **REST Countries API** and **Open-Meteo** to give rich,
+comparative country data with live weather — **no API key, no pip installs**.
 
 ## What it does that the API websites don't
 
-- Compare multiple countries side-by-side in a single table (population, area, temperature, wind, conditions)
-- See live weather for a country's capital instantly alongside its factual data
-- Filter and list all countries in a region, sorted by population
-- No sign-up, no key, runs offline-first with graceful degradation
+- **Compare** multiple countries side-by-side in one table (population, area, temperature, wind, conditions)
+- **Info** — live weather for a country's capital alongside its factual data in one command
+- **Expand borders** — resolve ISO codes to full country names (`KOR` → `South Korea`)
+- **Region** — list all countries in a region, sorted by population
+- Graceful degradation: country info still prints if weather is unavailable
 
 ---
 
 ## Requirements
 
-- **Python 3.11+** (uses standard library only — no pip installs)
-- Internet access (to reach the two free APIs)
+- **Python 3.10 or later** (standard library only — no pip installs needed)
+- Internet access
 
-Verify your Python version:
+Verify:
 ```bash
-python3 --version
+python3 --version   # must be 3.10+
 ```
 
 ---
 
-## How to run
+## How to run (fresh machine)
 
 ```bash
 git clone https://github.com/youruser/country-weather-explorer.git
@@ -37,7 +39,8 @@ python3 app.py --help
 ```bash
 python3 app.py info Japan
 python3 app.py info "New Zealand"
-python3 app.py info Germany --no-weather    # skip weather fetch
+python3 app.py info Germany --expand-borders   # full border country names
+python3 app.py info France --no-weather        # skip weather fetch
 ```
 
 #### `compare` — Side-by-side table for two or more countries
@@ -46,7 +49,7 @@ python3 app.py compare India China "United States"
 python3 app.py compare Brazil Argentina --no-weather
 ```
 
-#### `region` — List all countries in a region (sorted by population)
+#### `region` — All countries in a region, sorted by population
 ```bash
 python3 app.py region Europe
 python3 app.py region Asia
@@ -55,37 +58,38 @@ python3 app.py region Africa
 
 ---
 
-## Run the test suite
+## Run the tests
 
 ```bash
 python3 test_app.py
 ```
 
-All 22 tests use only the standard library (`unittest` + `unittest.mock`) — no pytest needed.
+39 tests, standard library only (`unittest` + `unittest.mock`). No pytest needed.
 
 ---
 
 ## APIs used
 
-| API | Base URL | Auth | Rate limit |
+| API | Base URL | Auth | Free tier |
 |-----|----------|------|-----------|
-| REST Countries v3.1 | `https://restcountries.com/v3.1` | None | ~100 req/min |
+| REST Countries v3.1 | `https://restcountries.com/v3.1` | None | Unlimited |
 | Open-Meteo | `https://api.open-meteo.com/v1/forecast` | None | 10,000 req/day |
 
-Both are completely free and require no registration.
+Both are completely free and require no registration or API key.
 
 ---
 
-## Error handling (deliberately tested)
+## Error handling (the assessment says "we will deliberately test these")
 
 | Scenario | Behaviour |
 |----------|-----------|
-| API timeout | Retries up to 2× with exponential back-off; shows clear error |
-| API 5xx error | Same retry logic as timeout |
-| API 4xx error | Fails immediately (no retry); shows clean message |
-| Country not found | Returns exit code 1 with a descriptive error |
-| Weather unavailable | Country info still displayed; weather section omitted |
-| Ambiguous country name | Lists matches and picks the best one |
-| Bad input (< 2 countries for compare) | Returns exit code 1 with instruction |
-| Spaces in country name | URL-encoded correctly before API call |
-| Keyboard interrupt | Clean exit (code 130) |
+| API timeout (`socket.timeout`) | Retries up to 2× with back-off; clean error message |
+| API 5xx error | Same retry logic |
+| API 4xx error | Fails immediately (no retry); clean error message |
+| Malformed/HTML API response | `RuntimeError` with message, not a `JSONDecodeError` crash |
+| Country not found | Exit code 1, descriptive stderr message |
+| Weather fetch fails | Country info still prints; weather section omitted |
+| Ambiguous country name | Exact match used if found; otherwise first result + notice |
+| `compare` with < 2 valid countries | Exit code 1 with explanation |
+| Spaces in country name | URL-encoded before API call (`New Zealand` → `New%20Zealand`) |
+| Keyboard interrupt (Ctrl-C) | Clean exit (code 130), not swallowed by retry loop |
